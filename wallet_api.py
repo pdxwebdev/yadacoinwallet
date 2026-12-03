@@ -118,6 +118,16 @@ class SendTransactionView(BaseHandler):
         inputs = args.get("inputs")
         dry_run = args.get("dry_run")
         exact_match = args.get("exact_match", False)
+        if args.get("batch"):
+            result = await TU.send_batched(
+                config,
+                to,
+                value,
+                from_address=from_address,
+                fee_per_tx=float(args.get("fee_per_tx", 0) or 0),
+                dry_run=dry_run,
+            )
+            return self.render_as_json(result)
         txn = await TU.send(
             config,
             to,
