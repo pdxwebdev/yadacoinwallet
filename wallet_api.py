@@ -25,6 +25,7 @@ from bitcoin.wallet import P2PKHBitcoinAddress
 
 from yadacoin.core.config import Config
 from yadacoin.core.identity import Identity
+from yadacoin.core.keyeventlog import KeyEventLog, public_key_address
 from yadacoin.core.transactionutils import TU
 from yadacoin.decorators.jwtauth import jwtauthwallet
 from yadacoin.http.base import BaseHandler
@@ -323,7 +324,7 @@ class ReceivedPendingTransactionsView(BaseHandler):
         public_key = self.get_query_argument("public_key")
         include_zero = self.get_query_argument("include_zero", False)
         page = int(self.get_query_argument("page", 1)) - 1
-        address = str(P2PKHBitcoinAddress.from_pubkey(bytes.fromhex(public_key)))
+        address = public_key_address(public_key)
         query = {
             "outputs.to": address,
             "public_key": {"$ne": public_key},
@@ -349,7 +350,7 @@ class ReceivedTransactionsView(BaseHandler):
         public_key = self.get_query_argument("public_key")
         include_zero = self.get_query_argument("include_zero", False)
         page = int(self.get_query_argument("page", 1)) - 1
-        address = str(P2PKHBitcoinAddress.from_pubkey(bytes.fromhex(public_key)))
+        address = public_key_address(public_key)
         query = [
             {
                 "$match": {
@@ -500,16 +501,12 @@ class PaymentHandler(BaseHandler):
         mempool = [
             x
             async for x in pending
-            if to_address
-            != str(P2PKHBitcoinAddress.from_pubkey(bytes.fromhex(x["public_key"])))
+            if to_address != public_key_address(x["public_key"])
         ]
         blockchain = [
             x["txn"]
             async for x in result
-            if to_address
-            != str(
-                P2PKHBitcoinAddress.from_pubkey(bytes.fromhex(x["txn"]["public_key"]))
-            )
+            if to_address != public_key_address(x["txn"]["public_key"])
         ]
         return self.render_as_json({"payments": blockchain + mempool})
 
@@ -563,9 +560,7 @@ class ConvertPublicKeyToAddressHandler(BaseHandler):
         public_key = self.get_query_argument("public_key")
         return self.render_as_json(
             {
-                "address": str(
-                    P2PKHBitcoinAddress.from_pubkey(bytes.fromhex(public_key))
-                ),
+                "address": public_key_address(public_key),
                 "public_key": public_key,
             }
         )
@@ -650,6 +645,285 @@ class UnwrapFulfillmentHandler(BaseHandler):
         self.write({"relationships": [rel for rel in relationships if rel]})
 
 
+
+class KelWalletHistoryHandler(BaseHandler):
+    """Transaction history aggregated across all addresses in a KEL.
+
+    Query:
+      address  (required) — any current or historical KEL/PQ address
+      limit    (optional, default 50, max 200)
+      page     (optional, 1-based)
+      include_rotations (optional) — include zero-value KEL rotation events
+    """
+
+    KEL_HASH_FIELDS = (
+        "public_key_hash",
+        "prerotated_key_hash",
+        "twice_prerotated_key_hash",
+        "confirming_public_key_hash",
+        "confirming_prerotated_key_hash",
+        "confirming_twice_prerotated_key_hash",
+    )
+
+    async def get(self):
+        address = (self.get_query_argument("address", "") or "").strip()
+        if not address:
+            self.set_status(400)
+            return self.write({"status": False, "message": "address required"})
+        try:
+            limit = int(self.get_query_argument("limit", "50"))
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(limit, 200))
+        try:
+            page = int(self.get_query_argument("page", "1"))
+        except (TypeError, ValueError):
+            page = 1
+        page = max(1, page)
+        include_rotations = str(
+            self.get_query_argument("include_rotations", "0")
+        ).lower() in ("1", "true", "yes")
+
+        try:
+            addresses = set(
+                await KeyEventLog.get_kel_addresses(
+                    address=address, onchain_only=True
+                )
+                or []
+            )
+        except Exception:
+            addresses = set()
+        addresses.add(address)
+
+        log = []
+        try:
+            log = await KeyEventLog.get_log(address=address, onchain_only=False) or []
+        except Exception:
+            log = []
+
+        public_keys = set()
+        log_ids = set()
+        for txn in log:
+            for attr in ("public_key", "confirming_public_key"):
+                value = getattr(txn, attr, "") or ""
+                if isinstance(value, str) and value:
+                    public_keys.add(value)
+            for rotation in getattr(txn, "rotations", None) or []:
+                value = getattr(rotation, "public_key", "") or ""
+                if isinstance(value, str) and value:
+                    public_keys.add(value)
+            tid = getattr(txn, "transaction_signature", "") or ""
+            if tid:
+                log_ids.add(tid)
+
+        db = self.config.mongo.async_db
+        docs = {}
+
+        def _add_doc(txn, confirmed, block_index=None):
+            tid = txn.get("id")
+            if not tid:
+                return
+            existing = docs.get(tid)
+            if existing and existing.get("_confirmed") and not confirmed:
+                return
+            docs[tid] = {
+                "txn": txn,
+                "_confirmed": bool(confirmed),
+                "_block_index": block_index,
+            }
+
+        def _match_clauses(prefix, addrs, pubkeys):
+            p = f"{prefix}." if prefix else ""
+            clauses = []
+            if addrs:
+                addrs_list = list(addrs)
+                clauses.append({f"{p}outputs.to": {"$in": addrs_list}})
+                for field in self.KEL_HASH_FIELDS:
+                    clauses.append({f"{p}{field}": {"$in": addrs_list}})
+            if pubkeys:
+                pub_list = list(pubkeys)
+                clauses.append({f"{p}public_key": {"$in": pub_list}})
+                clauses.append({f"{p}confirming_public_key": {"$in": pub_list}})
+            return clauses
+
+        initial_clauses = _match_clauses("", addresses, public_keys)
+        if initial_clauses:
+            txn_or = {"$or": initial_clauses}
+            block_txn_or = {"$or": _match_clauses("transactions", addresses, public_keys)}
+            pipeline = [
+                {"$match": {"transactions": {"$elemMatch": txn_or}}},
+                {"$unwind": "$transactions"},
+                {"$match": block_txn_or},
+                {"$project": {"_id": 0, "index": 1, "txn": "$transactions"}},
+            ]
+            async for row in db.blocks.aggregate(pipeline, allowDiskUse=True):
+                _add_doc(row.get("txn") or {}, True, row.get("index"))
+            async for txn in db.miner_transactions.find(txn_or):
+                _add_doc(txn, False)
+
+        source_ids = {
+            tid
+            for tid, wrapped in docs.items()
+            if any(
+                isinstance(out, dict) and out.get("to") in addresses
+                for out in (wrapped.get("txn", {}).get("outputs") or [])
+            )
+        }
+        source_ids.update(log_ids)
+        input_ids_to_find = list(source_ids)
+        for start in range(0, len(input_ids_to_find), 400):
+            chunk = input_ids_to_find[start : start + 400]
+            if not chunk:
+                continue
+            spend_clauses = [{"transactions.inputs.id": {"$in": chunk}}]
+            block_pipeline = [
+                {
+                    "$match": {
+                        "transactions": {
+                            "$elemMatch": {"inputs.id": {"$in": chunk}}
+                        }
+                    }
+                },
+                {"$unwind": "$transactions"},
+                {"$match": spend_clauses[0]},
+                {"$project": {"_id": 0, "index": 1, "txn": "$transactions"}},
+            ]
+            async for row in db.blocks.aggregate(
+                block_pipeline, allowDiskUse=True
+            ):
+                _add_doc(row.get("txn") or {}, True, row.get("index"))
+            async for txn in db.miner_transactions.find(
+                {"inputs.id": {"$in": chunk}}
+            ):
+                _add_doc(txn, False)
+
+        items = []
+        for tid, wrapped in docs.items():
+            txn = wrapped.get("txn") or {}
+            outputs = txn.get("outputs") or []
+            inputs = txn.get("inputs") or []
+            input_ids = {
+                inp.get("id")
+                for inp in inputs
+                if isinstance(inp, dict) and inp.get("id")
+            }
+            signed_by_us = (
+                txn.get("public_key") in public_keys
+                or txn.get("confirming_public_key") in public_keys
+            )
+            spends_ours = bool(input_ids & source_ids)
+            is_ours = signed_by_us or spends_ours
+
+            owned_for_txn = set(addresses)
+            kel_field_addresses = set()
+            if is_ours:
+                for field in self.KEL_HASH_FIELDS:
+                    value = txn.get(field) or ""
+                    if value:
+                        owned_for_txn.add(value)
+                        kel_field_addresses.add(value)
+            received = sum(
+                float(out.get("value") or 0.0)
+                for out in outputs
+                if isinstance(out, dict)
+                and out.get("to") in addresses
+                and out.get("to") not in kel_field_addresses
+            )
+            sent = (
+                sum(
+                    float(out.get("value") or 0.0)
+                    for out in outputs
+                    if isinstance(out, dict)
+                    and out.get("to") not in owned_for_txn
+                )
+                if is_ours
+                else 0.0
+            )
+            fee = float(txn.get("fee") or 0.0) + float(
+                txn.get("masternode_fee") or 0.0
+            )
+            if is_ours and sent > 0:
+                direction = "sent"
+                amount = sent
+            elif received > 0:
+                direction = "received"
+                amount = received
+            else:
+                direction = "rotation"
+                amount = 0.0
+            if direction == "received" and is_ours and received > 0:
+                direction = "self"
+            if direction in ("rotation", "self") and not include_rotations:
+                continue
+
+            txn_time = txn.get("time")
+            if txn_time is None:
+                txn_time = 0
+            confirmed = bool(wrapped.get("_confirmed"))
+            if is_ours and sent > 0:
+                net_amount = -(sent + fee)
+            elif direction == "received":
+                net_amount = received
+            else:
+                net_amount = 0.0
+            items.append(
+                {
+                    "id": tid,
+                    "hash": txn.get("hash") or tid,
+                    "time": int(txn_time),
+                    "version": txn.get("version"),
+                    "confirmed": confirmed,
+                    "pending": not confirmed,
+                    "block_index": wrapped.get("_block_index"),
+                    "direction": direction,
+                    "amount": f"{amount:.8f}",
+                    "net_amount": f"{net_amount:.8f}",
+                    "received_amount": f"{received:.8f}",
+                    "sent_amount": f"{sent:.8f}",
+                    "fee": f"{fee:.8f}",
+                    "inputs": sorted(input_ids),
+                    "outputs": [
+                        {
+                            "to": out.get("to"),
+                            "value": float(out.get("value") or 0.0),
+                        }
+                        for out in outputs
+                        if isinstance(out, dict)
+                    ],
+                    "public_key": txn.get("public_key") or "",
+                    "public_key_hash": txn.get("public_key_hash") or "",
+                    "confirming_public_key_hash": txn.get(
+                        "confirming_public_key_hash"
+                    )
+                    or "",
+                }
+            )
+
+        def _sort_key(item):
+            return (
+                1 if item["pending"] else 0,
+                -(item["time"] or 0),
+                item["id"] or "",
+            )
+
+        items.sort(key=_sort_key)
+        total = len(items)
+        start = (page - 1) * limit
+        page_items = items[start : start + limit]
+        return self.render_as_json(
+            {
+                "status": True,
+                "address": address,
+                "kel_addresses": sorted(addresses),
+                "transactions": page_items,
+                "total": total,
+                "limit": limit,
+                "page": page,
+                "has_more": start + len(page_items) < total,
+            }
+        )
+
+
 WALLET_HANDLERS = [
     (r"/unwrap-fulfillment", UnwrapFulfillmentHandler),
     (r"/wallet?([\/a-z]+)", WalletHandler),
@@ -660,6 +934,8 @@ WALLET_HANDLERS = [
     (r"/unlocked", UnlockedHandler),
     (r"/unlock", UnlockHandler),
     (r"/get-past-pending-sent-txns", SentPendingTransactionsView),
+    (r"/get-wallet-history", KelWalletHistoryHandler),
+    (r"/get-kel-wallet-history", KelWalletHistoryHandler),
     (r"/get-past-sent-txns", SentTransactionsView),
     (r"/get-past-pending-received-txns", ReceivedPendingTransactionsView),
     (r"/get-past-received-txns", ReceivedTransactionsView),
